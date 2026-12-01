@@ -207,6 +207,15 @@ class EnrollVoterRequest(BaseModel):
     municipalityName: str = PydanticField(min_length=1, max_length=100)
 
 
+class CheckVoterEnrollmentRequest(BaseModel):
+    cardUid: Optional[str] = PydanticField(default=None, pattern=r"^[0-9A-F]{8,20}$")
+
+
+class CompleteVoterEnrollmentRequest(EnrollVoterRequest):
+    cardUid: str = PydanticField(pattern=r"^[0-9A-F]{8,20}$")
+    faceEmbedding: str = PydanticField(min_length=1, max_length=8192)
+
+
 class FaceEnrollmentRequest(BaseModel):
     faceEmbedding: str = PydanticField(min_length=1, max_length=8192)
     confirmReplacement: bool = False
@@ -572,15 +581,14 @@ def rejectAlreadyVoted(db: Session, voteSession: VoteSession):
     raise HTTPException(status_code=409, detail="Este votante ya emitio su voto")
 
 
-@app.post("/api/v1/voters", dependencies=[Depends(verifyAdminKey)])
-def enrollVoter(request: EnrollVoterRequest, db: Session = Depends(getDbSession)):
+def buildVoterForEnrollment(request: EnrollVoterRequest) -> Voter:
     if request.faceEmbedding:
         validateEncryptedEmbedding(request.faceEmbedding)
     stateName = normalizeRegionName(request.stateName)
     municipalityName = normalizeRegionName(request.municipalityName)
     if stateName == "" or municipalityName == "":
         raise HTTPException(status_code=422, detail="El estado y el municipio son obligatorios")
-    voter = Voter(
+    return Voter(
         fullName=request.fullName.strip(),
         cardUid=normalizeCardUid(request.cardUid),
         fingerprintSlot=request.fingerprintSlot,
@@ -588,13 +596,58 @@ def enrollVoter(request: EnrollVoterRequest, db: Session = Depends(getDbSession)
         stateName=stateName,
         municipalityName=municipalityName,
     )
+
+
+def voterEnrollmentResponse(voter: Voter) -> dict:
+    return {"voterId": voter.id, "stateName": voter.stateName, "municipalityName": voter.municipalityName}
+
+
+@app.post("/api/v1/voters", dependencies=[Depends(verifyAdminKey)])
+def enrollVoter(request: EnrollVoterRequest, db: Session = Depends(getDbSession)):
+    voter = buildVoterForEnrollment(request)
     db.add(voter)
     try:
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail="Tarjeta o huella ya registradas")
-    return {"voterId": voter.id, "stateName": stateName, "municipalityName": municipalityName}
+    return voterEnrollmentResponse(voter)
+
+
+@app.post("/api/v1/admin/enrollment/check", dependencies=[Depends(verifyAdminKey)])
+def checkVoterEnrollment(request: CheckVoterEnrollmentRequest, db: Session = Depends(getDbSession)):
+    if is_kiosk_locked(db):
+        raise HTTPException(status_code=423, detail="El dispositivo Kiosk está bloqueado por seguridad")
+    cardRegistered = False
+    if request.cardUid is not None:
+        cardRegistered = db.exec(select(Voter.id).where(Voter.cardUid == request.cardUid)).first() is not None
+    return {
+        "cardRegistered": cardRegistered,
+        "fingerprintSlots": db.exec(select(Voter.fingerprintSlot).order_by(Voter.fingerprintSlot)).all(),
+    }
+
+
+@app.post("/api/v1/admin/enrollment/complete", dependencies=[Depends(verifyAdminKey)])
+def completeVoterEnrollment(request: CompleteVoterEnrollmentRequest, db: Session = Depends(getDbSession)):
+    voter = buildVoterForEnrollment(request)
+    if not voter.fullName:
+        raise HTTPException(status_code=422, detail="El nombre completo es obligatorio")
+    require_kiosk_available(db)
+    db.add(voter)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        prior = db.exec(select(Voter).where(Voter.cardUid == voter.cardUid)).first()
+        # Un reintento tras perder la respuesta conserva el mismo sobre AES-GCM.
+        if prior and (
+            prior.fullName, prior.fingerprintSlot, prior.stateName, prior.municipalityName, prior.faceEmbedding
+        ) == (
+            voter.fullName, voter.fingerprintSlot, voter.stateName, voter.municipalityName, voter.faceEmbedding
+        ):
+            return voterEnrollmentResponse(prior)
+        raise HTTPException(status_code=409, detail="Tarjeta o huella ya registradas")
+    return voterEnrollmentResponse(voter)
 
 
 @app.get("/api/v1/voters", dependencies=[Depends(verifyAdminKey)])
@@ -1119,6 +1172,12 @@ def getKioskLockStatus(db: Session = Depends(getDbSession)):
             db.flush()
             incident = db.get(SecurityIncident, lock.incidentId)
         db.commit()
+    photo_id = None
+    if incident and incident.status == "PHOTO_STORED":
+        photo_id = db.exec(select(IncidentPhoto.incidentId).where(
+            IncidentPhoto.incidentId == incident.id,
+            IncidentPhoto.capturedAt > photo_cutoff(),
+        )).first()
     return {
         "deviceId": DEFAULT_KIOSK_DEVICE_ID,
         "isLocked": bool(lock and lock.isLocked),
@@ -1127,6 +1186,7 @@ def getKioskLockStatus(db: Session = Depends(getDbSession)):
         "lockedByAttemptType": lock.lockedByAttemptType if lock else None,
         "incidentId": incident.id if incident else None,
         "photoStatus": incident.status if incident else None,
+        "hasPhoto": photo_id is not None,
     }
 
 

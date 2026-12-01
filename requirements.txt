@@ -4,6 +4,7 @@ sqlmodel>=0.0.22,<1
 psycopg[binary]>=3.2,<4
 pydantic>=2.8,<3
 requests>=2.32,<3
+pyserial>=3.5,<4
 cryptography>=43,<47
 numpy>=1.26,<3
 customtkinter>=5.2,<6

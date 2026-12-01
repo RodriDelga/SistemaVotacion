@@ -6,17 +6,21 @@ existente; la interfaz no importa este módulo (solo main.py lo hace).
 """
 from __future__ import annotations
 
-import uuid
-from datetime import datetime, timezone
 import threading
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Mapping
+from datetime import datetime, timezone
+from io import BytesIO
+from typing import Mapping, Optional
+
+from PIL import Image, ImageDraw
 
 from kiosk_ui.core.controller import Services
 from kiosk_ui.core.models import Candidate, Position, StepResult, SubmitOutcome, SubmitResult
+from kiosk_ui.core.ports import IncidentPhotoError
 
+DEMO_EVIDENCE_KEY = "demo"
 
 @dataclass(frozen=True)
 class Scenario:
@@ -72,6 +76,7 @@ class MockKit:
         self.lock_reason = ""
         self.incident_id: Optional[str] = None
         self.photo_status: Optional[str] = None
+        self._incident_photo: Optional[bytes] = None
         self.locked_at: Optional[str] = None
         self.admin_cards = {"ADMIN001", "ADMIN_DEMO"}
         self.incident_log: list[dict] = []
@@ -87,7 +92,17 @@ class MockKit:
         return [s.label for s in self.scenarios]
 
     def services(self) -> Services:
-        return Services(self.card_reader, self.fingerprint, self.face, self.backend)
+        return Services(self.card_reader, self.fingerprint, self.face, self.backend,
+                        self._capture_incident_photo)
+
+    @staticmethod
+    def _capture_incident_photo() -> bytes:
+        with Image.new("RGB", (640, 360), "#e8effa") as frame, BytesIO() as output:
+            draw = ImageDraw.Draw(frame)
+            draw.rectangle((150, 110, 490, 250), fill="#0b1f3a")
+            draw.text((320, 180), "FOTO DE DEMOSTRACION", fill="white", anchor="mm")
+            frame.save(output, format="JPEG")
+            return output.getvalue()
 
     def tap(self, label: str) -> bool:
         """Simula acercar una tarjeta. Se ignora si el lector no está esperando."""
@@ -103,6 +118,7 @@ class MockKit:
         self.incident_id = str(uuid.uuid4())
         self.locked_at = datetime.now(timezone.utc).isoformat()
         self.photo_status = "PHOTO_PENDING"
+        self._incident_photo = None
 
     def tap_admin_card(self, card_uid: str = "ADMIN001") -> None:
         """Simula acercar una tarjeta de administrador."""
@@ -239,6 +255,7 @@ class _MockBackend:
             "lockedAt": self._kit.locked_at,
             "incidentId": self._kit.incident_id,
             "photoStatus": self._kit.photo_status,
+            "hasPhoto": self._kit._incident_photo is not None,
         }
 
     def unlock_device(self, scan: dict) -> dict:
@@ -254,4 +271,14 @@ class _MockBackend:
         if self._kit.photo_status == "PHOTO_PENDING":
             self._kit.incident_log.append({"id": incident_id, "photo_len": len(photo_bytes or b"")})
             self._kit.photo_status = "PHOTO_STORED" if photo_bytes else "CAMERA_ERROR"
-        return {"success": True, "incidentId": incident_id, "status": self._kit.photo_status}
+            self._kit._incident_photo = photo_bytes
+        return {"success": True, "incidentId": incident_id, "status": self._kit.photo_status,
+                "hasPhoto": self._kit._incident_photo is not None}
+
+    def get_incident_photo(self, incident_id: str, admin_key: str) -> bytes:
+        if admin_key != DEMO_EVIDENCE_KEY:
+            raise IncidentPhotoError("Clave administrativa incorrecta.")
+        photo = self._kit._incident_photo
+        if incident_id != self._kit.incident_id or photo is None:
+            raise IncidentPhotoError("La foto ya no está disponible.")
+        return photo

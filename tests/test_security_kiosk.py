@@ -26,7 +26,8 @@ from common.hmac_protocol import (
 from face_crypto import encrypt_embedding
 from kiosk_ui.core.controller import Services, VotingController
 from kiosk_ui.core.models import Phase
-from kiosk_ui.adapters.mock import MockKit
+from kiosk_ui.adapters.mock import DEMO_EVIDENCE_KEY, MockKit
+from kiosk_ui.core.ports import IncidentPhotoError
 
 
 class SecurityKioskIntegrationTests(unittest.TestCase):
@@ -310,6 +311,8 @@ class SecurityKioskIntegrationTests(unittest.TestCase):
 
     def test_photo_auth_validation_idempotence_and_retention(self):
         incident_id = self.biometric_incident()
+        lock_path = "/api/v1/kiosk/lock"
+        self.assertFalse(self.kiosk("GET", lock_path).json()["hasPhoto"])
         output = BytesIO()
         Image.new("RGB", (4, 4), "red").save(output, format="JPEG")
         jpeg = output.getvalue()
@@ -320,7 +323,9 @@ class SecurityKioskIntegrationTests(unittest.TestCase):
         self.assertEqual(self.kiosk("POST", endpoint, json={**payload, "id": str(uuid.uuid4())}).status_code, 404)
         self.assertEqual(self.kiosk("POST", endpoint, json=payload).json()["status"], "PHOTO_STORED")
         self.assertEqual(self.kiosk("POST", endpoint, json={"id": incident_id, "captureFailed": True}).json()["status"], "PHOTO_STORED")
+        self.assertTrue(self.kiosk("GET", lock_path).json()["hasPhoto"])
         self.assertEqual(self.kiosk("GET", path).status_code, 401)
+        self.assertEqual(self.client.get(path, headers={"X-Admin-Key": "incorrecta"}).status_code, 401)
         photo = self.admin("GET", path)
         self.assertEqual(photo.content, jpeg)
         self.assertEqual(photo.headers["cache-control"], "no-store")
@@ -329,6 +334,7 @@ class SecurityKioskIntegrationTests(unittest.TestCase):
             photo.capturedAt = backend.photo_cutoff()
             db.commit()
         self.assertEqual(self.admin("GET", path).status_code, 404)
+        self.assertFalse(self.kiosk("GET", lock_path).json()["hasPhoto"])
         self.assertEqual(self.admin("DELETE", f"{endpoint}/expired-photos").json(), {"deleted": 1})
         self.assertFalse(self.admin("GET", endpoint).json()[0]["hasPhoto"])
 
@@ -384,6 +390,35 @@ class SecurityKioskIntegrationTests(unittest.TestCase):
         kit.tap_admin_card("ADMIN001")
         self.pump_until(controller, lambda: controller.phase is Phase.IDLE)
         self.assertFalse(controller.is_locked)
+
+    def test_controller_delivers_photo_only_for_the_current_lock(self):
+        kit = MockKit(delay=0.01)
+        kit.lock("Incidente de prueba")
+        controller = VotingController(kit.services())
+        self.addCleanup(controller.shutdown)
+        controller.reset()
+        self.pump_until(controller, lambda: controller.can_view_incident_photo)
+
+        results = []
+        self.assertTrue(controller.request_incident_photo("incorrecta", results.append))
+        self.pump_until(controller, lambda: len(results) == 1)
+        self.assertIsInstance(results[0], IncidentPhotoError)
+        self.assertTrue(controller.request_incident_photo(DEMO_EVIDENCE_KEY, results.append))
+        self.pump_until(controller, lambda: len(results) == 2)
+        with Image.open(BytesIO(results[1])) as image:
+            self.assertEqual(image.format, "JPEG")
+        self.assertTrue(controller.is_locked)
+
+        # La foto puede llegar después de que el operador desbloquee con NFC.
+        stale_result = Mock()
+        with patch.object(controller, "_spawn") as spawn:
+            self.assertTrue(controller.request_incident_photo(DEMO_EVIDENCE_KEY, stale_result))
+        _, finish_request = spawn.call_args.args
+        kit.tap_admin_card()
+        self.pump_until(controller, lambda: not controller.is_locked)
+        finish_request(results[1])
+        stale_result.assert_not_called()
+        self.assertFalse(controller.request_incident_photo(DEMO_EVIDENCE_KEY, stale_result))
 
     def test_controller_does_not_read_voter_card_without_backend(self):
         kit = MockKit(delay=0.01)

@@ -57,6 +57,7 @@ Ejecute la suite desde un entorno local sin credenciales de despliegue. Usa SQLi
 
 ## Documentación
 
+- [Alta de votantes](docs/ALTA_VOTANTES.md) con tarjeta RFID/NFC, rostro y huella, incluida una demostración.
 - [Índice técnico](docs/README.md) y [cobertura de la rúbrica](docs/14-cobertura-rubrica.md).
 - [Arquitectura general](docs/02-arquitectura-general.md), [sensores y actuadores](docs/07-sensores-actuadores.md) y [modelo de datos](docs/04-base-de-datos.md).
 - [Guía de instalación](docs/09-guia-instalacion.md), [guía de usuario](docs/10-guia-usuario.md) y [API](docs/11-api-software.md).

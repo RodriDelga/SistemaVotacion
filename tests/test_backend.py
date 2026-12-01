@@ -124,6 +124,43 @@ class BackendIntegrationTest(unittest.TestCase):
             {"commandId": command_id, "fingerprintSlot": slot},
         )
 
+    def test_enrollment_app_requires_admin_and_complete_idempotent_registration(self):
+        allow = {"X-Admin-Key": "test-admin-key"}
+        check_path = "/api/v1/admin/enrollment/check"
+        complete_path = "/api/v1/admin/enrollment/complete"
+        payload = {
+            "fullName": "Nueva Persona Ficticia",
+            "cardUid": "0A12B3C4",
+            "stateName": "  Estádo ",
+            "municipalityName": " Município ",
+            "fingerprintSlot": 2,
+            "faceEmbedding": encrypt_embedding([0.1] * 128),
+        }
+        self.assertEqual(self.kiosk("POST", check_path, json={}).status_code, 401)
+        self.assertEqual(self.kiosk("POST", complete_path, json=payload).status_code, 401)
+        claimed = self.client.post(check_path, json={"cardUid": "04A1B2C3"}, headers=allow)
+        self.assertEqual(claimed.json(), {"cardRegistered": True, "fingerprintSlots": [1]})
+        for invalid in ({"faceEmbedding": ""}, {"faceEmbedding": "imagen sin cifrar"}, {"municipalityName": " "}):
+            response = self.client.post(complete_path, json={**payload, **invalid}, headers=allow)
+            self.assertEqual(response.status_code, 422)
+        self.assertEqual(
+            self.client.post(check_path, json={"cardUid": payload["cardUid"]}, headers=allow).json(),
+            {"cardRegistered": False, "fingerprintSlots": [1]},
+        )
+        created = self.client.post(complete_path, json=payload, headers=allow)
+        self.assertEqual(created.status_code, 200)
+        self.assertEqual(created.json()["stateName"], "ESTADO")
+        self.assertEqual(created.json()["municipalityName"], "MUNICIPIO")
+        retry = self.client.post(complete_path, json=payload, headers=allow)
+        self.assertEqual(retry.json(), created.json())
+        duplicate = self.client.post(complete_path, json={**payload, "cardUid": "0A12B3C5"}, headers=allow)
+        self.assertEqual(duplicate.status_code, 409)
+        with Session(backend.engine) as db:
+            voter = db.get(backend.Voter, created.json()["voterId"])
+            self.assertTrue(voter.isEnabled)
+            self.assertFalse(voter.hasVoted)
+            self.assertEqual(voter.faceEmbedding, payload["faceEmbedding"])
+
     def test_complete_flow_order_privacy_and_duplicate(self):
         session_id = self.start()
         early = self.kiosk("GET", f"/api/v1/session/{session_id}/ballot")

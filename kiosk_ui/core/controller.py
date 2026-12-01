@@ -23,7 +23,7 @@ from typing import Any, Callable, Optional
 from kiosk_ui.core.models import (
     Candidate, Phase, Position, Step, StepResult, StepStatus, SubmitOutcome, SubmitResult,
 )
-from kiosk_ui.core.ports import CardReader, FaceVerifier, FingerprintVerifier, VotingBackend
+from kiosk_ui.core.ports import CardReader, FaceVerifier, FingerprintVerifier, IncidentPhotoError, VotingBackend
 
 log = logging.getLogger(__name__)
 
@@ -69,6 +69,7 @@ class VotingController:
         self.incident_id: Optional[str] = None
         self.admin_unlock_message = ""
         self.photo_status: Optional[str] = None
+        self._incident_has_photo = False
         self.ballot: tuple[Position, ...] = ()
         self.position_index = 0
         self.selections: dict[str, str] = {}   # selección temporal; NO es el voto registrado
@@ -92,6 +93,10 @@ class VotingController:
     @property
     def is_complete(self) -> bool:
         return bool(self.ballot) and all(p.id in self.selections for p in self.ballot)
+
+    @property
+    def can_view_incident_photo(self) -> bool:
+        return self.is_locked and bool(self.incident_id) and self._incident_has_photo
 
     def selected_candidate(self, position: Position) -> Optional[Candidate]:
         cid = self.selections.get(position.id)
@@ -213,7 +218,7 @@ class VotingController:
         self.phase = Phase.LOCKED
         self.lock_reason = state.get("reason") or "Dispositivo bloqueado por seguridad."
         self.incident_id = state.get("incidentId")
-        self.photo_status = state.get("photoStatus")
+        self._set_photo_status(state.get("photoStatus"), state.get("hasPhoto"))
         self._voter_ref = None
         self.selections.clear()
         self.ballot = ()
@@ -287,11 +292,36 @@ class VotingController:
             return {}
 
         def done(result: Any) -> None:
-            self.photo_status = result.get("status") if isinstance(result, dict) else "UPLOAD_ERROR"
+            if isinstance(result, dict):
+                self._set_photo_status(result.get("status"), result.get("hasPhoto"))
+            else:
+                self._set_photo_status("UPLOAD_ERROR")
             self._notify()
             self._start_admin_card_listener()
 
         self._spawn(report, done)
+
+    def _set_photo_status(self, status: Optional[str], available: Optional[bool] = None) -> None:
+        self.photo_status = status
+        self._incident_has_photo = status == "PHOTO_STORED" and available is not False
+
+    def request_incident_photo(
+        self, admin_key: str, on_result: Callable[[bytes | IncidentPhotoError], None],
+    ) -> bool:
+        incident_id = self.incident_id
+        if incident_id is None or not self.can_view_incident_photo:
+            return False
+
+        def done(result: Any) -> None:
+            if not self.can_view_incident_photo or self.incident_id != incident_id:
+                return
+            if isinstance(result, (bytes, IncidentPhotoError)):
+                on_result(result)
+            else:
+                on_result(IncidentPhotoError("No se pudo consultar la foto del incidente."))
+
+        self._spawn(lambda: self._svc.backend.get_incident_photo(incident_id, admin_key), done)
+        return True
 
     def _start_admin_card_listener(self, delay: float = 0) -> None:
         cancel = self._cancel
@@ -316,6 +346,8 @@ class VotingController:
             if isinstance(result, dict) and result.get("incidentId") and result["incidentId"] != incident_id:
                 self._enter_locked(result)
                 return
+            if isinstance(result, dict) and "photoStatus" in result:
+                self._set_photo_status(result["photoStatus"], result.get("hasPhoto"))
             if isinstance(result, PermissionError) or getattr(result, "status_code", None) == 403:
                 self.admin_unlock_message = "Tarjeta no autorizada. El dispositivo permanece bloqueado."
             elif isinstance(result, Exception):

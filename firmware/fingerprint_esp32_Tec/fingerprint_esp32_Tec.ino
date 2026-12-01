@@ -10,6 +10,7 @@
 //   Revisa la hoja de datos: no todos los modelos admiten 3V3 ni tienen los mismos colores.
 
 #include <Adafruit_Fingerprint.h>
+#include "../fingerprint_enrollment.h"
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <Preferences.h>
@@ -724,6 +725,20 @@ void handleSerialCommand() {
         Serial.read();
     }
     if (command == '\r' || command == '\n') {
+        return;
+    }
+    if (command == 'g') {
+        Serial.println("ALTA1 READY");
+        return;
+    }
+    if (command == 'n') {
+        if (autoState != AUTO_IDLE) {
+            voterEnrollment::printError("BUSY");
+        } else if (!sensorReady) {
+            voterEnrollment::printError("SENSOR");
+        } else {
+            voterEnrollment::run(finger, captureToBuffer, waitForFinger, FINGER_WAIT_MS);
+        }
         return;
     }
     if (autoState != AUTO_IDLE) {

@@ -7,9 +7,10 @@ import sys
 import threading
 import time
 import unittest
+import uuid
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import requests
 
@@ -20,6 +21,7 @@ from kiosk_ui.adapters.real.api_client import VotingApi
 from kiosk_ui.adapters.real.biometrics import FaceVerifier, FingerprintVerifier
 from kiosk_ui.adapters.real.nfc import NfcCardReader
 from kiosk_ui.core.models import StepResult
+from kiosk_ui.core.ports import IncidentPhotoError
 from simulators.nfc_server import build_handler
 
 
@@ -179,6 +181,65 @@ class HeartbeatTest(unittest.TestCase):
         self.assertEqual(first.kwargs["json"], {"components": {"camera": "offline"}})
         self.assertEqual(second.kwargs["json"], {"components": {"camera": "online", "nfc": "online"}})
         close.assert_called_once()
+
+
+class IncidentPhotoHttpTest(unittest.TestCase):
+    def test_photo_request_is_separate_and_uses_only_the_supplied_admin_key(self):
+        incident_id = str(uuid.uuid4())
+        api = VotingApi("http://127.0.0.1:8000", "device-key-for-test")
+        self.addCleanup(api.close)
+        response = MagicMock(status_code=200, headers={"Content-Type": "image/jpeg"})
+        response.__enter__.return_value = response
+        response.iter_content.return_value = iter((b"part-one", b"part-two"))
+        with patch.object(requests.Session, "get", autospec=True, return_value=response) as get:
+            self.assertEqual(api.get_incident_photo(incident_id, "clave-de-prueba"), b"part-onepart-two")
+            session, path = get.call_args.args
+            self.assertIsNot(session, api._http)
+            self.assertFalse(session.trust_env)
+            self.assertEqual(path, f"{api.base_url}/api/v1/security/incidents/{incident_id}/photo")
+            self.assertEqual(get.call_args.kwargs["headers"], {
+                "X-Admin-Key": "clave-de-prueba", "Accept": "image/jpeg",
+            })
+            self.assertFalse(get.call_args.kwargs["allow_redirects"])
+            self.assertNotIn("X-Admin-Key", api._http.headers)
+            for status, message in ((401, "incorrecta"), (404, "disponible"), (302, "entregar")):
+                with self.subTest(status=status), self.assertRaisesRegex(IncidentPhotoError, message):
+                    response.status_code = status
+                    api.get_incident_photo(incident_id, "clave-de-prueba")
+
+    def test_lan_url_uses_loopback_for_the_same_active_incident(self):
+        incident_id = str(uuid.uuid4())
+        api = VotingApi("http://backend.test:8123", "device-key-for-test")
+        self.addCleanup(api.close)
+        lock = MagicMock(status_code=200)
+        lock.__enter__.return_value = lock
+        lock.json.return_value = {"isLocked": True, "incidentId": incident_id}
+        photo = MagicMock(status_code=200, headers={"Content-Type": "image/jpeg"})
+        photo.__enter__.return_value = photo
+        photo.iter_content.return_value = [b"evidence"]
+        with patch.object(requests.Session, "get", autospec=True, side_effect=[lock, photo]) as get:
+            self.assertEqual(api.get_incident_photo(incident_id, "clave-de-prueba"), b"evidence")
+            probe, download = get.call_args_list
+            self.assertEqual(probe.args[1], "http://127.0.0.1:8123/api/v1/kiosk/lock")
+            self.assertEqual(probe.kwargs["headers"], {"X-Device-Key": "device-key-for-test"})
+            self.assertFalse(probe.kwargs["allow_redirects"])
+            self.assertEqual(download.args[1], f"http://127.0.0.1:8123/api/v1/security/incidents/{incident_id}/photo")
+            self.assertEqual(download.kwargs["headers"]["X-Admin-Key"], "clave-de-prueba")
+
+    def test_admin_credentials_are_not_sent_when_the_local_api_cannot_confirm_the_incident(self):
+        api = VotingApi("http://backend.test:8123", "device-key-for-test")
+        self.addCleanup(api.close)
+        other_lock = MagicMock(status_code=200)
+        other_lock.__enter__.return_value = other_lock
+        other_lock.json.return_value = {"isLocked": True, "incidentId": str(uuid.uuid4())}
+        for result in (requests.ConnectionError(), other_lock):
+            with self.subTest(result=type(result).__name__):
+                with patch.object(requests.Session, "get", side_effect=[result]) as get:
+                    with self.assertRaisesRegex(IncidentPhotoError, "HTTPS"):
+                        api.get_incident_photo(str(uuid.uuid4()), "clave-de-prueba")
+                get.assert_called_once()
+                self.assertEqual(get.call_args.args[0], "http://127.0.0.1:8123/api/v1/kiosk/lock")
+                self.assertNotIn("X-Admin-Key", get.call_args.kwargs["headers"])
 
 
 class NfcHttpIntegrationTest(unittest.TestCase):

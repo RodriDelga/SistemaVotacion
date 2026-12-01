@@ -20,7 +20,7 @@ El PN532 con el firmware incluido firma su lectura NFC y el backend comprueba qu
 
 | Método y ruta | Credencial | Uso |
 | --- | --- | --- |
-| `GET /api/v1/kiosk/lock` | `X-Device-Key` | Devuelve dispositivo, bloqueo, motivo, incidente y estado de evidencia. |
+| `GET /api/v1/kiosk/lock` | `X-Device-Key` | Devuelve dispositivo, bloqueo, motivo, incidente, estado de evidencia y el indicador `hasPhoto` para fotos vigentes. |
 | `POST /api/v1/kiosk/lock` | `X-Device-Key` | Bloquea por intervención operativa. Recibe `reason`. Si ya está bloqueado, devuelve el incidente vigente. |
 | `POST /api/v1/kiosk/unlock` | `X-Device-Key` y lectura NFC firmada | Recibe `{"scan":{...}}` con la respuesta del lector y el UUID del incidente como `sessionId`. La lectura debe estar vigente. |
 | `POST /api/v1/security/incidents` | `X-Device-Key` | Adjunta evidencia al incidente biométrico activo. Recibe `id` y `photoBase64` con JPEG de hasta 2 MiB, o `captureFailed:true`. Conserva el primer resultado registrado. |
@@ -35,6 +35,8 @@ La sesión expone `fingerprintAttemptsRemaining` y `faceAttemptsRemaining`. Los 
 ## Evidencia y retención
 
 La Raspberry Pi intenta capturar un JPEG dentro de los 30 segundos del evento para reducir el riesgo de fotografiar a otra persona tras un reinicio. Ante fallo de envío, reintenta con los mismos bytes en memoria. Un fallo de cámara queda registrado como `CAMERA_ERROR`. Si se autoriza un desbloqueo con evidencia todavía pendiente, queda registrado como `PHOTO_UNAVAILABLE`.
+
+En la pantalla de bloqueo, pulse **Ver foto del incidente** cuando haya evidencia vigente e introduzca la clave administrativa de FastAPI (`ADMIN_KEY`). En la misma Raspberry Pi, el kiosco puede consultar el JPEG en `http://127.0.0.1:8000`. Si la URL configurada usa la IP de red de la Pi, el kiosco verifica que la API en `127.0.0.1` y el mismo puerto tenga el incidente activo antes de enviar la clave administrativa. Cuando FastAPI corre en otro equipo, use su URL HTTPS. La imagen se muestra en memoria durante un máximo de 30 segundos y el visor también se cierra al desbloquear el dispositivo. La consulta mantiene el bloqueo activo. En modo demo, el escenario de huella rechazada permite abrir una imagen ficticia con la clave `demo` después de agotar los intentos.
 
 El JPEG se almacena en la base privada. `INCIDENT_PHOTO_RETENTION_DAYS` vale 30 por defecto. La API impide la descarga al vencer ese plazo. Programe una llamada administrativa diaria a la ruta de purga y aplique la política correspondiente a respaldos y exportaciones. Restrinja el acceso a la base y habilite cifrado de almacenamiento según el entorno.
 

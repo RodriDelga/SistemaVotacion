@@ -4,7 +4,8 @@ Reglas de este módulo:
 * Solo dibuja y reenvía acciones al VotingController; no importa hardware ni red.
 * Todo acceso a widgets ocurre en el hilo principal: el controlador se consulta
   con after() (`_tick` -> `controller.pump()`) y avisa por `on_change`.
-* Nunca se muestra información biométrica ni la referencia del votante.
+* No se muestran plantillas biométricas ni la referencia del votante.
+* El visor del incidente requiere autorización administrativa.
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ from kiosk_ui.core.controller import UNCERTAIN_MESSAGE, VotingController
 from kiosk_ui.core.models import Candidate, Phase, Step, StepStatus, SubmitOutcome
 from kiosk_ui.core.ports import DemoHooks
 from kiosk_ui.ui import photos
+from kiosk_ui.ui.incident_photo import IncidentPhotoDialog
 from kiosk_ui.ui.theme import C, Theme
 
 RESULT_AUTO_RETURN_S = 10   # solo tras un registro confirmado
@@ -592,23 +594,35 @@ class LockedScreen(Screen):
     def __init__(self, master, app) -> None:
         super().__init__(master, app)
         t = self.t
+        compact = t.scale <= 0.65
         box = ctk.CTkFrame(self, fg_color="transparent")
-        box.place(relx=0.5, rely=0.48, anchor="center")
+        box.place(relx=0.5, rely=0.5 if compact else 0.48, anchor="center")
 
         # Insignia de alerta de seguridad
-        shield_frame = ctk.CTkFrame(box, fg_color="#FFEBEE", border_width=3, border_color=C.ERR,
-                                    corner_radius=t.s(24), width=t.s(120), height=t.s(120))
-        shield_frame.pack(pady=(0, t.s(16)))
+        heading = ctk.CTkFrame(box, fg_color="transparent")
+        heading.pack()
+        icon_size = t.s(58 if compact else 120)
+        shield_frame = ctk.CTkFrame(heading, fg_color="#FFEBEE", border_width=3, border_color=C.ERR,
+                                    corner_radius=t.s(16 if compact else 24), width=icon_size, height=icon_size)
+        if compact:
+            shield_frame.pack(side="left", padx=(0, t.s(14)))
+        else:
+            shield_frame.pack(pady=(0, t.s(16)))
         shield_frame.pack_propagate(False)
-        self.label(shield_frame, "🔒", 56, True, C.ERR).place(relx=0.5, rely=0.5, anchor="center")
-
-        self.label(box, "DISPOSITIVO BLOQUEADO", 48, True, C.ERR).pack()
-        self.label(box, "Bloqueo preventivo por seguridad", 28, True, C.NAVY).pack(pady=(t.s(4), t.s(18)))
+        self.label(shield_frame, "🔒", 32 if compact else 56, True, C.ERR).place(
+            relx=0.5, rely=0.5, anchor="center",
+        )
+        self.label(heading, "DISPOSITIVO BLOQUEADO", 42 if compact else 48, True, C.ERR).pack(
+            side="left" if compact else "top",
+        )
+        self.label(box, "Bloqueo preventivo por seguridad", 28, True, C.NAVY).pack(
+            pady=(t.s(4), t.s(10 if compact else 18)),
+        )
 
         # Panel de detalles
         info_panel = ctk.CTkFrame(box, fg_color=C.SURFACE, border_width=2, border_color=C.BORDER,
                                   corner_radius=t.s(16), width=t.s(820))
-        info_panel.pack(padx=t.s(20), pady=(0, t.s(20)), fill="x")
+        info_panel.pack(padx=t.s(20), pady=(0, t.s(12 if compact else 20)), fill="x")
 
         self._reason_lbl = self.label(
             info_panel, "", 24, False, C.TEXT, wraplength=t.s(760), justify="center"
@@ -619,11 +633,14 @@ class LockedScreen(Screen):
             info_panel, "", 20, False, C.MUTED, wraplength=t.s(760), justify="center"
         )
         self._incident_lbl.pack(padx=t.s(20), pady=(0, t.s(14)))
+        self._view_photo = t.button(info_panel, "Ver foto del incidente", self._open_photo, compact=True,
+                                    width=t.s(330))
+        self._photo_dialog: Optional[IncidentPhotoDialog] = None
 
         # Indicación de desbloqueo físico
         unlock_box = ctk.CTkFrame(box, fg_color="#F1F5F9", border_width=2, border_color="#CBD5E1",
                                   corner_radius=t.s(16))
-        unlock_box.pack(fill="x", padx=t.s(20), pady=(0, t.s(14)))
+        unlock_box.pack(fill="x", padx=t.s(20), pady=(0, t.s(8 if compact else 14)))
 
         self.label(unlock_box, "Desbloqueo de Administrador", 24, True, C.NAVY).pack(
             padx=t.s(20), pady=(t.s(12), t.s(4))
@@ -665,13 +682,34 @@ class LockedScreen(Screen):
         if hasattr(self.app.demo, "tap_admin_card"):
             self.app.demo.tap_admin_card(uid)
 
+    def _open_photo(self) -> None:
+        incident_id = self.c.incident_id
+        if self._photo_dialog is None and incident_id is not None and self.c.can_view_incident_photo:
+            self._photo_dialog = IncidentPhotoDialog(self, self.t, self.c, incident_id, self._close_photo)
+
+    def _close_photo(self) -> None:
+        if self._photo_dialog is not None:
+            self._photo_dialog.destroy()
+            self._photo_dialog = None
+
+    def on_hide(self) -> None:
+        self._close_photo()
+
     def refresh(self) -> None:
         c = self.c
+        can_view = c.can_view_incident_photo
+        if can_view and not self._view_photo.winfo_manager():
+            self._view_photo.pack(pady=(0, self.t.s(14)))
+        elif not can_view:
+            self._view_photo.pack_forget()
+        if self._photo_dialog is not None and (not can_view or self._photo_dialog.incident_id != c.incident_id):
+            self._close_photo()
+
         reason = c.lock_reason or "Se ha alcanzado el límite máximo de intentos de autenticación permitidos."
         self._reason_lbl.configure(text=f"Motivo: {reason}")
         photo_text = {
             "PHOTO_PENDING": "Captura y envío de evidencia pendientes",
-            "PHOTO_STORED": "Evidencia fotográfica registrada",
+            "PHOTO_STORED": "Evidencia fotográfica registrada" if can_view else "Foto no disponible",
             "CAMERA_ERROR": "Incidente registrado sin foto por fallo de captura",
             "PHOTO_UNAVAILABLE": "Incidente registrado sin foto",
             "UPLOAD_ERROR": "Incidente registrado. No se pudo confirmar el envío de la foto",

@@ -14,6 +14,10 @@ from typing import Mapping, Optional, Protocol, Sequence
 from kiosk_ui.core.models import Position, StepResult, SubmitResult
 
 
+class IncidentPhotoError(Exception):
+    """Error de consulta con un mensaje apto para mostrar al administrador."""
+
+
 class CardReader(Protocol):
     def wait_for_card(self, cancel: threading.Event) -> StepResult:
         """Espera una tarjeta y la valida. Devuelve voter_ref si es válida."""
@@ -45,6 +49,9 @@ class VotingBackend(Protocol):
     def unlock_device(self, scan: dict) -> dict: ...
 
     def report_incident(self, incident_id: str, photo_bytes: Optional[bytes]) -> dict: ...
+
+    def get_incident_photo(self, incident_id: str, admin_key: str) -> bytes:
+        """Devuelve el JPEG vigente o lanza IncidentPhotoError."""
 
 
 class DemoHooks(Protocol):

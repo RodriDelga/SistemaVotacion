@@ -4,10 +4,13 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
+from urllib.parse import urlsplit
+from uuid import UUID
 
 import requests
 
 from kiosk_ui.core.models import Candidate, Position, SubmitOutcome, SubmitResult
+from kiosk_ui.core.ports import IncidentPhotoError
 
 OFFICE_TITLES = {
     "MAYOR": "Presidente Municipal",
@@ -15,6 +18,7 @@ OFFICE_TITLES = {
     "PRESIDENT": "Presidente de la República",
 }
 VOTE_FIELDS = {"PRESIDENT": "presidentId", "GOVERNOR": "governorId", "MAYOR": "mayorId"}
+MAX_INCIDENT_PHOTO_BYTES = 2 * 1024 * 1024
 
 
 @dataclass
@@ -145,3 +149,69 @@ class VotingApi:
             import base64
             payload["photoBase64"] = base64.b64encode(photo_bytes).decode("ascii")
         return self._request("POST", "/api/v1/security/incidents", json=payload)
+
+    def get_incident_photo(self, incident_id: str, admin_key: str) -> bytes:
+        try:
+            incident_id = str(UUID(incident_id))
+        except ValueError as exc:
+            raise IncidentPhotoError("El identificador del incidente no es válido.") from exc
+
+        try:
+            # La clave administrativa se envía únicamente con esta solicitud.
+            with requests.Session() as http:
+                photo_base_url = self._incident_photo_base_url(http, incident_id)
+                with http.get(
+                    f"{photo_base_url}/api/v1/security/incidents/{incident_id}/photo",
+                    headers={"X-Admin-Key": admin_key, "Accept": "image/jpeg"},
+                    timeout=self.timeout_s,
+                    allow_redirects=False,
+                    stream=True,
+                ) as response:
+                    if response.status_code in (401, 403):
+                        raise IncidentPhotoError("Clave administrativa incorrecta.")
+                    if response.status_code in (404, 410):
+                        raise IncidentPhotoError("La foto ya no está disponible.")
+                    if response.status_code != 200:
+                        raise IncidentPhotoError("El servidor no pudo entregar la foto.")
+                    media_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                    if media_type != "image/jpeg":
+                        raise IncidentPhotoError("El servidor no devolvió una foto JPEG.")
+                    photo = bytearray()
+                    for chunk in response.iter_content(chunk_size=64 * 1024):
+                        photo.extend(chunk)
+                        if len(photo) > MAX_INCIDENT_PHOTO_BYTES:
+                            raise IncidentPhotoError("La foto supera el tamaño admitido.")
+                    if not photo:
+                        raise IncidentPhotoError("La foto está vacía.")
+                    return bytes(photo)
+        except (requests.RequestException, UnicodeError) as exc:
+            raise IncidentPhotoError("No se pudo consultar la foto. Revise la conexión o la clave.") from exc
+
+    def _incident_photo_base_url(self, http: requests.Session, incident_id: str) -> str:
+        api_url = urlsplit(self.base_url)
+        if api_url.scheme == "https":
+            return self.base_url
+        if api_url.scheme != "http":
+            raise IncidentPhotoError("Configure API_BASE_URL con HTTP local o HTTPS.")
+
+        http.trust_env = False  # Las consultas locales no pasan por un proxy.
+        if api_url.hostname in {"127.0.0.1", "::1", "localhost"}:
+            return self.base_url
+
+        # FastAPI puede estar en la misma Pi aunque el kiosco use su dirección de la red.
+        # Confirma el incidente con la clave de dispositivo antes de enviar la administrativa.
+        local_url = api_url._replace(netloc=f"127.0.0.1:{api_url.port or 80}").geturl()
+        try:
+            with http.get(
+                local_url + "/api/v1/kiosk/lock",
+                headers={"X-Device-Key": self.device_key},
+                timeout=min(self.timeout_s, 2),
+                allow_redirects=False,
+            ) as response:
+                state = response.json() if response.status_code == 200 else None
+        except (requests.RequestException, ValueError):
+            state = None
+        if isinstance(state, dict) and state.get("isLocked") is True and state.get("incidentId") == incident_id:
+            return local_url
+
+        raise IncidentPhotoError("No se encontró este incidente en FastAPI local. Si la API está en otro equipo, use HTTPS.")

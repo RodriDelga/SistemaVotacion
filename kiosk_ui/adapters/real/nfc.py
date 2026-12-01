@@ -23,7 +23,7 @@ _UID_RE = re.compile(r"^[0-9A-F]{8,20}$")
 
 
 class NfcCardReader:
-    def __init__(self, api: VotingApi, base_url: Optional[str] = None,
+    def __init__(self, api: Optional[VotingApi] = None, base_url: Optional[str] = None,
                  key_hex: Optional[str] = None, device_id: Optional[str] = None) -> None:
         self.api = api
         self.base_url = (base_url or os.getenv("NFC_ESP32_URL", "http://192.168.1.51")).rstrip("/")
@@ -44,8 +44,10 @@ class NfcCardReader:
         self._io_lock = threading.Lock()
 
     def wait_for_card(self, cancel: threading.Event) -> StepResult:
+        if self.api is None:
+            raise RuntimeError("Se requiere la API de votación para abrir una sesión.")
         try:
-            scan = self._scan(cancel, str(uuid.uuid4()))
+            scan = self.scan_card(cancel)
             if scan is None:
                 return StepResult(False, "No se detectó una tarjeta a tiempo. Intente de nuevo.")
             backend_session = self.api.start_session(scan["uid"])
@@ -59,6 +61,10 @@ class NfcCardReader:
             return StepResult(False, str(exc))
         encender_tarjeta()
         return StepResult(True, "Tarjeta validada", backend_session)
+
+    def scan_card(self, cancel: threading.Event) -> Optional[dict]:
+        """Lee y valida el PN532 sin iniciar una sesión de voto."""
+        return self._scan(cancel, str(uuid.uuid4()))
 
     def read_admin_card(self, cancel: threading.Event, incident_id: str) -> Optional[dict]:
         return self._scan(cancel, incident_id)
